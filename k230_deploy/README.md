@@ -1,5 +1,7 @@
 # K230 后方来车识别部署包
 
+> v1.1（2026-12-18）请使用 `rear_vehicle_320_tuned.zip`，入口放在 SD 卡根目录。模型为 `road_320.kmodel`，配套车辆距离修正系数位于 `rear_vehicle/road_range.py`。新版测距、数据集评估和限制见 `reports/road_320_tuned.md`。下文保留原版上板记录。
+
 ## 1. 上板验证结果
 
 已在实际开发板上验证：
@@ -189,6 +191,8 @@ STATS FPS=18.7 DET=1 RISK=2
 
 ## 10.1 UART1 控制识别运行状态
 
+检测到行人或任意车辆时，板端通过 UART1 发送单字节十六进制 `02`（`0x02`，不附加换行）。首次检测立即发送；持续检测时约每 8 秒发送一次，行人和车辆共用间隔。没有目标或识别暂停时不发送；目标消失、切换类型和暂停恢复均不清除间隔。此功能独立于测距风险和语音报警，串口工具请使用 HEX 接收查看。发送间隔可在 `serial_control.py` 的 `DETECTION_INTERVAL_MS = 8000` 调整。
+
 控制模块文件为：
 
 ```text
@@ -202,9 +206,9 @@ STATS FPS=18.7 DET=1 RISK=2
 | `0x01` | `START` | 恢复取帧、推理和报警 |
 | `0x00` | `STOP` | 暂停取帧和推理，并关闭报警 |
 
-UART1 接线：USB-TTL TXD->GPIO10/RX、RXD->GPIO9/TX、GND->GND。串口参数：`152000 baud、8N1、无流控`。串口工具选择 HEX 发送，输入 `01` 启动、`00` 停止，不输入 `0x`。
+UART1 接线：USB-TTL TXD->GPIO10/RX、RXD->GPIO9/TX、GND->GND。串口参数：`115200 baud、8N1、无流控`。推荐用 HEX 发送 `01` 启动、`00` 停止；同时兼容 ASCII `01` / `00`（可带换行）。
 
-更新后需要重新复制 `serial_control.py` 和 `rear_vehicle_yolo11.py` 到板端并重启；启动日志应出现 `UART1 control ready: TX=GPIO9 RX=GPIO10 baud=152000`。
+更新后需要复制 `main.py`、`serial_control.py` 和 `rear_vehicle_yolo11.py` 到板端并重启；启动日志应出现 `UART1 ready: TX=GPIO9 RX=GPIO10 baud=115200 8N1`。
 
 电脑端安装 `pyserial` 后使用：
 
@@ -230,8 +234,8 @@ python k230_deploy/tools/serial_control_client.py --port COMx start
 - 行人语音：注意啦，后面有人
 - 车辆语音：注意啦，后面有车
 - 语音文件：`attention_person.pcm`、`attention_vehicle.pcm`
-- 蜂鸣提示：检测到目标时播放两声短蜂鸣，`YbBuzzer` 音量 100；同一风险等级和目标类型 5 秒内不重复蜂鸣或播报
-- 旋律播放：后台线程循环，风险消失立即停止
+- 蜂鸣提示：每次语音开始时播放两声短蜂鸣，`YbBuzzer` 音量 100
+- 语音循环：首次满足报警条件立即播报，播报结束后等待 4 秒，有目标风险才再次播报；目标切换和检测抖动不跳过等待。目标消失时播完当前句，UART 停止命令可中断
 - 音量参数：`SPEAKER_AMPLITUDE = 1.0`，语音 PCM 使用 `SPEECH_GAIN = 12.0` 增益并限幅以提高平均响度，蜂鸣音色与 `voice -1.py` 一致（2700 Hz、100%、80 ms 两声）。
 - 后台线程播放，摄像头和 AI 推理循环保持运行
 

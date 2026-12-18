@@ -1,6 +1,19 @@
 # K230 后方来车识别系统
 
-> 文档整理日期：2026-10-03  
+## v1.1 测距优化版
+
+本版本发布统一的单模型 `road_320` 候选包，包含车辆距离修正头、K230
+`kmodel`、板端代码和验证报告。推荐部署包为
+[`rear_vehicle_320_tuned.zip`](k230_deploy/rear_vehicle_320_tuned.zip)。
+
+在相同检测框上，后视 holdout 的车辆近端距离 MAE 从 2.278 m 降到 1.952 m，
+KITTI tracking 从 1.739 m 降到 1.529 m。后视集中双方共有的 92 个目标，配对
+MAE 从 1.087 m 降到 0.315 m。桌面 ONNX CPU 中位延迟从 23.18 ms 降到
+10.94 ms。上述结果来自数据集和主机评估，尚未替代实际相机标定或 K230 实机
+测试。完整限制和分组数据见
+[`road_320_tuned.md`](k230_deploy/reports/road_320_tuned.md)。
+
+> v1.1，320 测距优化版更新于 2026-12-18
 > 适用硬件：CanMV K230 YAHBOOM 1G  
 > 当前推荐运行版本：320 车辆 + 人物双模型  
 > 板端代码唯一来源：`k230_deploy/board/`
@@ -9,10 +22,13 @@
 
 本工程实现一套面向骑行场景的后方来车识别与预警系统，运行平台为 CanMV K230。系统通过 GC2093 CSI2 摄像头获取后方画面，使用 YOLO11n 模型的 K230 INT8 `kmodel` 执行检测，再完成跟踪、单目测距、风险分级、画面叠加和喇叭报警。
 
-当前 320 版本同时运行两个模型：
+新版 SD 卡部署包为 [rear_vehicle_320_tuned.zip](k230_deploy/rear_vehicle_320_tuned.zip)，解压后将 `main.py` 和 `rear_vehicle/` 放到 SD 卡根目录。上次已部署版本另存为 [rear_vehicle_320_rollback.zip](k230_deploy/rear_vehicle_320_rollback.zip)。性能数据、评估范围和标定方法见[优化报告](k230_deploy/reports/road_320_tuned.md)。
 
-- `best_320.kmodel`：检测 `bus`、`car`、`microbus`、`motorbike`、`pickup-van`、`truck`。
-- `person_320.kmodel`：检测 `person`。
+v1.1 的 320 版本使用一个七类模型，车辆类启用学习到的距离修正，人员类
+继续使用几何测距。旧双模型文件仍保留在工程中作为回退方案。
+
+- `road_320.kmodel` 检测六类车辆和 `person`。
+- `road_range.py` 提供车辆距离修正系数。
 
 640 版本仍为纯车辆版本，精度更高，但速度约 9 FPS，适合精度优先而不是实时预警优先的场景。
 
@@ -31,7 +47,8 @@
 
 | 方案 | 模型 | 检测对象 | 板端实测速度 | 用途 |
 |---|---|---|---:|---|
-| 320 双模型 | `best_320.kmodel` + `person_320.kmodel` | 6 类车辆 + 人物 | 约 12.8 FPS | 默认，实时预警 |
+| 320 测距优化版 v1.1 | `road_320.kmodel` | 6 类车辆 + 人物 | 待接板 | 新版 |
+| 320 原版 | `best_320.kmodel` + `person_320.kmodel` | 6 类车辆 + 人物 | 约 12.8 FPS | 回退 |
 | 640 纯车辆 | `best_640.kmodel` | 6 类车辆 | 约 9.1 FPS | 精度优先 |
 | 原电脑端工程 | `models/best.pt`、ONNX | 6 类车辆 | 依赖电脑 | 训练、验证、导出 |
 
@@ -45,8 +62,11 @@
 /sdcard/
 ├── main.py                         # 可选：开机自动运行入口
 └── rear_vehicle/
-    ├── best_320.kmodel             # 320 车辆模型
-    ├── person_320.kmodel           # 320 人物模型
+    ├── road_320.kmodel             # v1.1 单模型
+    ├── road_range.py               # 车辆距离修正
+    ├── serial_control.py           # UART1
+    ├── attention_vehicle.pcm
+    ├── attention_person.pcm
     ├── labels.txt                  # 车辆 + person 标签
     ├── rear_vehicle_yolo11.py      # 320 双模型主程序
     ├── best_640.kmodel             # 可选：640 车辆模型
@@ -56,8 +76,11 @@
 如果只使用 320 版本，必须复制：
 
 ```text
-best_320.kmodel
-person_320.kmodel
+road_320.kmodel
+road_range.py
+serial_control.py
+attention_vehicle.pcm
+attention_person.pcm
 labels.txt
 rear_vehicle_yolo11.py
 ```
@@ -86,9 +109,8 @@ rear_vehicle_yolo11_640.py
 1. 启动 K230，使用 USB 连接电脑。
 2. Windows 文件资源管理器中通常会出现 `CanMV` 便携式设备。
 3. 进入 `CanMV/sdcard`。
-4. 将当前最新版文件从本工程的 `k230_deploy/board/` 和 `k230_deploy/kmodel/` 复制到 `/sdcard/rear_vehicle/`。
-其中 `serial_control.py` 也必须复制到 `/sdcard/rear_vehicle/`，用于 UART1 外部控制。
-5. 当前 320 源文件比 `rear_vehicle_k230_320.zip` 更新，发布或演示前应以 `k230_deploy/board/rear_vehicle_yolo11.py` 为准，不要直接依赖旧 ZIP。
+4. 解压 `k230_deploy/rear_vehicle_320_tuned.zip`，按包内层级复制至 `/sdcard/`。
+5. 开机日志应显示 `road_320.kmodel`、`learned classes` 和 `range fx/fy (px)`。
 6. 等待文件写入完成后再拔线或断电。
 
 ### 4.3 在 CanMV IDE 中运行
@@ -98,8 +120,8 @@ rear_vehicle_yolo11_640.py
 3. 确认关键配置：
 
 ```python
-KMODEL_PATH = "/sdcard/rear_vehicle/best_320.kmodel"
-PERSON_KMODEL_PATH = "/sdcard/rear_vehicle/person_320.kmodel"
+ROAD_MODEL_PATH = APP_DIR + "/road_320.kmodel"
+RANGE_COEFFICIENTS = ...  # 由 road_range.py 提供
 MODEL_INPUT_SIZE = 320
 RGB888P_SIZE = [320, 320]
 DISPLAY_MODE = "virt"
@@ -108,7 +130,7 @@ DISPLAY_MODE = "virt"
 4. 点击运行。正常时串口会出现类似输出：
 
 ```text
-rear vehicle ready: /sdcard/rear_vehicle/best_320.kmodel person: /sdcard/rear_vehicle/person_320.kmodel person_speaker: True vehicle_speaker: True display: virt
+rear vehicle ready: /sdcard/rear_vehicle/road_320.kmodel person: /sdcard/rear_vehicle/road_320.kmodel person_speaker: True vehicle_speaker: True display: virt
 speaker ready: rate=44100
 STATS FPS=... DET=... VEH=... PERSON=... RISK=... SPK=... DETAILS=...
 ```
@@ -120,14 +142,14 @@ STATS FPS=... DET=... VEH=... PERSON=... RISK=... SPK=... DETAILS=...
 1. 摄像头采集 RGB888P 图像。
 2. 车辆模型预处理与 KPU 推理。
 3. 车辆检测解码、类别阈值过滤和 NMS。
-4. 人物模型预处理与 KPU 推理。
+4. 人物模型复用同一份预处理张量，在 KPU 上推理。
 5. 只读取 COCO 模型中的 `person` 类分数并过滤。
 6. 合并检测框，执行 IoU 跟踪。
 7. 估算距离、接近速度和风险等级。
 8. 在画面上绘制检测框、类别、置信度、距离和风险状态。
 9. 根据当前策略更新喇叭。
 
-车辆和人物模型是顺序执行的，不是两个 KPU 并行执行。320 双模型速度约 12.8 FPS，适合作为默认版本。
+车辆和人物模型顺序执行。历史 320 双模型约 12.8 FPS，新版实机速度待测。
 
 ### 5.1 风险判断
 
@@ -136,8 +158,8 @@ STATS FPS=... DET=... VEH=... PERSON=... RISK=... SPK=... DETAILS=...
 | 状态 | 条件 | 喇叭 |
 |---|---|---|
 | 安全 | 距离大于 25 m，或无接近趋势 | 不响 |
-| 注意 | 距离 10~25 m 且接近速度不低于 0.2 m/s | 当前默认不响 |
-| 危险 | 距离不大于 10 m | 当前默认不响 |
+| 注意 | 距离 10~25 m 且接近速度不低于 0.2 m/s | 语音和蜂鸣 |
+| 危险 | 距离不大于 10 m | 语音和蜂鸣 |
 
 人物默认参数：
 
@@ -164,7 +186,7 @@ ENABLE_VEHICLE_SPEAKER = True
 - 车辆风险会触发喇叭。
 - 检测到人物时按照注意或危险等级触发喇叭。
 
-当前车辆和人物风险都会触发中文语音，并叠加两声短蜂鸣：行人播报“注意啦，后面有人”，车辆播报“注意啦，后面有车”。同一风险等级和目标类型在 5 秒内再次识别时只保持画面状态，不重复蜂鸣或播报。蜂鸣使用 `YbBuzzer`、音量 100；语音文件缺失时会自动使用短提示音兜底。
+当前车辆和人物风险都会触发中文语音，并叠加两声短蜂鸣：行人播报“注意啦，后面有人”，车辆播报“注意啦，后面有车”。首次满足报警条件立即播报，播报结束后静默等待 4 秒，仍满足报警条件时再次播报；目标短暂消失、风险等级变化或行人与车辆切换均不会跳过等待。目标消失时播完当前语音，UART 停止命令可立即中断。蜂鸣使用 `YbBuzzer`、音量 100；语音文件缺失时会自动使用短提示音兜底。
 
 ### 5.3 “试音”四档音量测试
 
@@ -233,19 +255,21 @@ USB-TTL RXD -> K230 GPIO9/TX
 USB-TTL GND -> K230 GND
 ```
 
-串口参数为 `152000 baud、8N1、无流控`。启停协议是单字节十六进制：
+串口参数为 `115200 baud、8N1、无流控`。推荐启停协议是单字节十六进制：
 
 ```text
 0x01 -> 启动，板端返回 START
 0x00 -> 停止，板端返回 STOP
 ```
 
-串口工具选择 HEX 发送，只输入 `01` 或 `00`，不要输入字符 `0x`，也不要添加回车换行。停止时暂停取帧、推理和报警，启动后从下一帧恢复，模型不会重复加载。
+检测到行人或任意车辆时，板端通过同一 UART1 发送单字节十六进制 `02`（`0x02`，不附加换行）。首次检测立即发送；持续检测时约每 8 秒发送一次，行人和车辆共用间隔。没有检测目标或识别暂停时不发送，目标短暂消失、切换类型或重新启动识别均不会清除发送间隔。此消息独立于测距风险和语音报警。串口工具请使用 HEX 接收查看；更新时同步复制 `serial_control.py` 和 `rear_vehicle_yolo11.py` 到 `/sdcard/rear_vehicle/`。
+
+串口工具选择 HEX 发送，只输入 `01` 或 `00`。程序也接受 ASCII `00` / `01`，可带 CR/LF。暂停时保留摄像头、KPU 和 UART，恢复时清空跟踪记录并重新开始静默计时。
 
 更新后复制 `serial_control.py` 和 `rear_vehicle_yolo11.py` 到板端并重启。启动日志应包含：
 
 ```text
-UART1 control ready: TX=GPIO9 RX=GPIO10 baud=152000
+UART1 ready: TX=GPIO9 RX=GPIO10 baud=115200 8N1
 ```
 
 电脑端工具需要 `pyserial`：
@@ -310,7 +334,7 @@ CLASS_MIN_CONFIDENCE = {
 distance = focal_length_px × target_real_size / target_pixel_size
 ```
 
-`focal_length_px` 根据 120° 水平视场角和输入宽度估算。以上参数是初始工程值，不是安全认证参数。
+新版默认采用 120° 水平视场角，假定 1920×1080 直接缩放至 320×320，分别估计横纵焦距。可用 `FOCAL_X_PX`、`FOCAL_Y_PX` 填入实测值。车辆融合宽高，行人优先使用身高。多帧回归同时计算距离和接近速度。
 
 ## 9. 640 版本
 
@@ -466,38 +490,17 @@ k230识别/
 
 ## 13. 版本一致性检查
 
-整理本文档时发现并确认：
-
-| 文件 | 当前状态 |
-|---|---|
-| `board/rear_vehicle_yolo11.py` | 最新版，715 行（已恢复双层显示管线修复黑屏），SHA-256 `11F9A9FA0703493A843CF9530A3D0DA9832DBB420EBEAE0C808A1771F2D62BF4` |
-| `package/rear_vehicle_320/rear_vehicle_yolo11.py` | 旧版，690 行，与最新 board 不一致 |
-| `rear_vehicle_k230_320.zip` | 旧版，内含脚本 SHA-256 `101E9F51F0A4F00170550902E879C2C9CC8E7CE8D62A9FBFC86AE1510A22D588` |
-| `board/rear_vehicle_yolo11_640.py` | 640 最新版，与 package/zip 一致 |
-| `best_320.kmodel` | 源目录、package、report 中的哈希一致 |
-| `person_320.kmodel` | 源目录与 package 哈希一致 |
-| `best_640.kmodel` | 源目录、package、report 中的哈希一致 |
-| `labels.txt` | 当前为 7 行，最后一行是 `person` |
-
-因此：
-
-- **320 部署 ZIP 目前不能视为最新完整交付包。**
-- 发布或上板时优先使用 `k230_deploy/board/` 中的最新源码。
-- 如果必须发 ZIP，应先重新打包 `board/`、`kmodel/`、`labels.txt` 和最新说明。
-- `reports/manifest.json` 记录的是 20:42 版本，未包含 21:42 后对 320 源码的修改。
-- `reports/board_test.md` 中的历史性能数据仍可参考，但最新 320 源码修改后应再跑一次实机确认。
-
-本次整理时桌面没有检测到已连接的 CanMV USB 设备，也没有运行中的 CanMV IDE，因此没有覆盖或重新读取当前 SD 卡，也没有在整理过程中重新启动识别程序。
+当前板端代码以 `board/` 为准，v1.1 的 `rear_vehicle_320_tuned.zip` 包含单模型、车辆测距系数、配套代码和两段语音。回退时覆盖为 `rear_vehicle_320_rollback.zip` 中的入口、脚本及原模型。更早的 ZIP 和 `reports/manifest.json` 仅供历史参考。
 
 ## 14. 常见问题
 
 ### 提示找不到 KMODEL
 
-检查模型文件名、目录和脚本中的 `KMODEL_PATH`。320 需要 `best_320.kmodel`，640 需要 `best_640.kmodel`。
+检查模型文件名、目录和脚本中的 `ROAD_MODEL_PATH`。v1.1 的 320 版本需要 `road_320.kmodel` 和 `road_range.py`，640 需要 `best_640.kmodel`。
 
 ### 人物模型加载失败
 
-确认 `person_320.kmodel` 已复制到 `/sdcard/rear_vehicle/`，并与 `PERSON_KMODEL_PATH` 完全一致。
+v1.1 不再单独加载人员模型。确认 `road_320.kmodel`、`road_range.py` 和 `labels.txt` 已复制到 `/sdcard/rear_vehicle/`。
 
 ### 有检测框但没有图像
 

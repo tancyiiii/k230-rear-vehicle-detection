@@ -6,7 +6,7 @@ import time
 import serial
 
 
-DEFAULT_BAUDRATE = 152000
+DEFAULT_BAUDRATE = 115200
 
 
 def send_command(port, command, baudrate=DEFAULT_BAUDRATE, timeout=2.0):
@@ -30,7 +30,7 @@ def send_command(port, command, baudrate=DEFAULT_BAUDRATE, timeout=2.0):
                 text = line.decode("utf-8", "replace").strip()
                 if text:
                     lines.append(text)
-                    if text in ("START", "STOP"):
+                    if text.startswith("START") or text.startswith("STOP"):
                         break
         return lines
 
@@ -43,6 +43,7 @@ def main():
     )
     parser.add_argument("--port", required=True, help="USB-to-TTL adapter port, for example COM8")
     parser.add_argument("--baudrate", type=int, default=DEFAULT_BAUDRATE)
+    parser.add_argument("--timeout", type=float, default=2.0, help="reply timeout in seconds")
     args = parser.parse_args()
     port = args.port
     print("K230 port:", port)
@@ -50,7 +51,7 @@ def main():
         "start": b"\x01",
         "stop": b"\x00",
     }[args.command]
-    for line in send_command(port, payload, args.baudrate):
+    for line in send_command(port, payload, args.baudrate, args.timeout):
         print(line)
 
 

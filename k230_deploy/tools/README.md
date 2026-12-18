@@ -10,8 +10,10 @@ C:\k230_deploy  ->  C:\Users\29813\Desktop\k230识别\k230_deploy
 
 ```powershell
 $env:DOTNET_ROOT = "C:\k230_deploy\tools\dotnet7"
-$env:PATH = "$env:DOTNET_ROOT;$env:PATH"
-$env:NNCASE_PLUGIN_PATH = "C:\k230_deploy\.venv_deploy\Lib\site-packages\nncase\modules\kpu"
+$env:DOTNET_ROOT_X64 = $env:DOTNET_ROOT
+$env:NNCASE_SITE = "C:\k230_deploy\.venv_deploy\Lib\site-packages"
+$env:PATH = "$env:DOTNET_ROOT;$env:NNCASE_SITE;$env:NNCASE_SITE\nncase;$env:PATH"
+$env:NNCASE_PLUGIN_PATH = "$env:NNCASE_SITE\nncase\modules\kpu"
 ```
 
 ## 已执行流程

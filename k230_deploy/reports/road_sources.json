@@ -1,0 +1,260 @@
+{
+  "original": {
+    "images": {
+      "train": 7548,
+      "valid": 1046,
+      "test": 965
+    },
+    "overlap_crc32": {
+      "valid": 0,
+      "test": 0
+    }
+  },
+  "detection_training": {
+    "local": {
+      "images": 7548,
+      "boxes": 53667,
+      "backgrounds": 0,
+      "per_class": {
+        "pickup-van": 3910,
+        "car": 14295,
+        "microbus": 3066,
+        "motorbike": 13925,
+        "person": 11668,
+        "bus": 6396,
+        "truck": 407
+      },
+      "manifest_sha256": "7f4a8a60e0d3d191118cd7cfce140b7d911b991d19a5c8bfdf0f1d10aac28e2a"
+    },
+    "kitti": {
+      "images": 3712,
+      "boxes": 16711,
+      "backgrounds": 1,
+      "per_class": {
+        "person": 2170,
+        "car": 13275,
+        "pickup-van": 938,
+        "truck": 328
+      },
+      "manifest_sha256": "0cf32b467e31e1651b8f8214f00b94294d6196ebd1e7a8ba55ba3bd12508a69d"
+    },
+    "coco": {
+      "images": 8221,
+      "boxes": 38148,
+      "backgrounds": 0,
+      "per_class": {
+        "person": 30108,
+        "car": 5228,
+        "bus": 697,
+        "truck": 1172,
+        "motorbike": 943
+      },
+      "manifest_sha256": "2512cbbdbbe0993e1986a8bd04e185624d5afa9e7d2df89a765d13ef25cc87f0"
+    },
+    "extra": {
+      "images": 9387,
+      "boxes": 38428,
+      "backgrounds": 1171,
+      "per_class": {
+        "person": 30373,
+        "car": 5261,
+        "truck": 1066,
+        "motorbike": 995,
+        "bus": 733
+      },
+      "manifest_sha256": "f716ed0610dac737e8966a9acdcbd4f955fa7732b19068b79b56a2115d564b15"
+    }
+  },
+  "av2_train": {
+    "logs": 700,
+    "projections": 2846,
+    "selected_view_targets": 2830,
+    "projected_boxes": 15576,
+    "images": 2580
+  },
+  "av2_val": {
+    "logs": 150,
+    "projections": 514,
+    "selected_view_targets": 514,
+    "projected_boxes": 2960,
+    "images": 457
+  },
+  "object_train": {
+    "unique_sha256": 3712,
+    "split_sha256": "b6417a1d9b18c8fdb085128e633d28ff321b7674a6d1b3841b8f43d865b281cb"
+  },
+  "object_val": {
+    "unique_sha256": 3769,
+    "split_sha256": "657ac4bcc1e156e5b106a4ca18e1f88e012787ea1d2b5d0adeea97fee903fa86"
+  },
+  "tracking": {
+    "0000": {
+      "frames": 154,
+      "overlap_sha256": {
+        "train": 10,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0001": {
+      "frames": 447,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 287
+      },
+      "held_out": true
+    },
+    "0002": {
+      "frames": 233,
+      "overlap_sha256": {
+        "train": 89,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0003": {
+      "frames": 144,
+      "overlap_sha256": {
+        "train": 23,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0004": {
+      "frames": 314,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 235
+      },
+      "held_out": true
+    },
+    "0005": {
+      "frames": 297,
+      "overlap_sha256": {
+        "train": 215,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0006": {
+      "frames": 270,
+      "overlap_sha256": {
+        "train": 154,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0007": {
+      "frames": 800,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 321
+      },
+      "held_out": true
+    },
+    "0008": {
+      "frames": 390,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 187
+      },
+      "held_out": true
+    },
+    "0009": {
+      "frames": 803,
+      "overlap_sha256": {
+        "train": 240,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0010": {
+      "frames": 294,
+      "overlap_sha256": {
+        "train": 197,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0011": {
+      "frames": 373,
+      "overlap_sha256": {
+        "train": 178,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0012": {
+      "frames": 78,
+      "overlap_sha256": {
+        "train": 18,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0013": {
+      "frames": 340,
+      "overlap_sha256": {
+        "train": 128,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0014": {
+      "frames": 106,
+      "overlap_sha256": {
+        "train": 65,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0015": {
+      "frames": 376,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 107
+      },
+      "held_out": true
+    },
+    "0016": {
+      "frames": 209,
+      "overlap_sha256": {
+        "train": 20,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0017": {
+      "frames": 145,
+      "overlap_sha256": {
+        "train": 17,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0018": {
+      "frames": 339,
+      "overlap_sha256": {
+        "train": 103,
+        "val": 0
+      },
+      "held_out": false
+    },
+    "0019": {
+      "frames": 1059,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 208
+      },
+      "held_out": true
+    },
+    "0020": {
+      "frames": 837,
+      "overlap_sha256": {
+        "train": 0,
+        "val": 296
+      },
+      "held_out": true
+    }
+  }
+}

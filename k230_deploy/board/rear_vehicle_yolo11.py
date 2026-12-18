@@ -2,8 +2,10 @@
 """K230 rear-vehicle recognition with YOLO11 and speaker alerts.
 
 Deploy layout on the K230 SD card:
-    /sdcard/rear_vehicle/best_320.kmodel
+    /sdcard/rear_vehicle/road_320.kmodel or road_384.kmodel
+    /sdcard/rear_vehicle/road_range.py
     /sdcard/rear_vehicle/rear_vehicle_yolo11.py
+Older vehicle_range_320 + person_only_320 models remain supported.
 
 This script follows the official CanMV K230 PipeLine/AIBase/Ai2d workflow.
 """
@@ -54,9 +56,24 @@ try:
 except BaseException:
     SerialControl = None
 
+try:
+    from road_range import RANGE_COEFFICIENTS
+except ImportError:
+    RANGE_COEFFICIENTS = {}
+
+try:
+    from road_range import PREFERRED_ROAD_SIZE
+except ImportError:
+    PREFERRED_ROAD_SIZE = 320
+
 
 # ---------------------------- deployment settings ----------------------------
-KMODEL_PATH = "/sdcard/rear_vehicle/best_320.kmodel"
+APP_DIR = "/sdcard/rear_vehicle"
+KMODEL_PATH = APP_DIR + "/best_320.kmodel"
+RANGE_MODEL_PATH = APP_DIR + "/vehicle_range_320.kmodel"
+COMPACT_PERSON_PATH = APP_DIR + "/person_only_320.kmodel"
+ROAD_MODEL_PATH = APP_DIR + "/road_320.kmodel"
+ROAD_384_PATH = APP_DIR + "/road_384.kmodel"
 MODEL_INPUT_SIZE = 320
 PERSON_KMODEL_PATH = "/sdcard/rear_vehicle/person_320.kmodel"
 PERSON_CLASS_ID = 6
@@ -66,23 +83,37 @@ DISPLAY_MODE = "virt"  # "virt" for CanMV IDE, "lcd" physical screen, "hdmi"
 
 LABELS = ["bus", "car", "microbus", "motorbike", "pickup-van", "truck", "person"]
 VEHICLE_WIDTHS_M = [2.5, 1.8, 2.0, 0.8, 2.0, 2.5, 0.8]
+PERSON_HEIGHT_M = 1.7
+TARGET_HEIGHTS_M = [3.1, 1.5, 2.1, 1.5, 1.9, 3.0, PERSON_HEIGHT_M]
 VEHICLE_CLASS_MAP = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
 PERSON_CLASS_MAP = {0: PERSON_CLASS_ID}
+ROAD_CLASS_MAP = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: PERSON_CLASS_ID}
+# Optional auxiliary sigmoid channels. They are not detection scores.
+DEPTH_CHANNELS = {0: 11, 1: 12, 3: 13, 4: 14, 5: 15, 6: 16}
+DEPTH_CORRECTION_SCALE = 0.40
 
 CONFIDENCE_THRESHOLD = 0.40
 NMS_THRESHOLD = 0.40
 MAX_BOXES = 50
 CLASS_MIN_CONFIDENCE = {0: 0.65, 1: 0.45, 2: 0.50, 3: 0.45, 4: 0.60, 5: 0.65, 6: 0.20}
+ROAD_MIN_CONFIDENCE = {0: 0.325, 1: 0.300, 2: 0.275, 3: 0.300, 4: 0.300, 5: 0.250, 6: 0.325}
+ROAD_384_CONFIDENCE = {0: 0.65, 1: 0.45, 2: 0.50, 3: 0.45, 4: 0.60, 5: 0.65, 6: 0.20}
 MAX_BUS_AREA_RATIO = 0.55
 WHOLE_FRAME_AREA_RATIO = 0.88
 
 HORIZONTAL_FOV_DEG = 120.0
+# GC2093 full-frame mode in the boot logs. Set both focal lengths in
+# AI-frame pixels when calibrated, including any crop or nonuniform resize.
+SOURCE_ASPECT_RATIO = 1920.0 / 1080.0
+FOCAL_X_PX = None
+FOCAL_Y_PX = None
 SAFE_DISTANCE_M = 25.0
 DANGER_DISTANCE_M = 10.0
 ATTENTION_SPEED_MPS = 0.2
 PERSON_SAFE_DISTANCE_M = 40.0
 PERSON_DANGER_DISTANCE_M = 15.0
-PERSON_HEIGHT_M = 1.7
+RANGE_WINDOW_MS = 420
+RANGE_RESET_MS = 350
 RISK_CONFIRM_FRAMES = 2
 STARTUP_GRACE_MS = 1200
 
@@ -98,9 +129,17 @@ SPEECH_GAIN = 12.0
 SPEECH_PERSON_PCM_PATH = "/sdcard/rear_vehicle/attention_person.pcm"
 SPEECH_VEHICLE_PCM_PATH = "/sdcard/rear_vehicle/attention_vehicle.pcm"
 USE_SPEECH_PROMPT = True
-ALERT_REPEAT_COOLDOWN_MS = 5000
+ALERT_REPEAT_COOLDOWN_MS = 4000  # Silent delay after each completed prompt.
 SPEECH_REPEAT_ATTENTION_MS = ALERT_REPEAT_COOLDOWN_MS
 SPEECH_REPEAT_DANGER_MS = ALERT_REPEAT_COOLDOWN_MS
+SPEECH_PLAY_WINDOW_MS = 5000
+
+ALERT_STATE_IDLE = 0
+ALERT_STATE_TRIGGERED = 1
+ALERT_STATE_PLAYING = 2
+ALERT_STATE_LOOP_WAIT = 3
+ALERT_STATE_STOPPING = 4
+ALERT_STATE_NAMES = ("IDLE", "TRIGGERED", "PLAYING", "LOOP_WAIT", "STOPPING")
 # Keep the hardware buzzer on the tested 2700 Hz tone.
 BUZZER_TONE = "classic"
 BUZZER_TONE_PRESETS = {
@@ -222,13 +261,26 @@ class VirtualPipeLine:
             except BaseException:
                 pass
         try:
+            Sensor.deinit()
+        except BaseException:
+            pass
+        try:
             Display.deinit()
         except BaseException:
             pass
         try:
-            MediaManager.deinit()
+            # force=True is required when the application will be started
+            # again in the same MicroPython VM.  The default force=False only
+            # clears Python bookkeeping and leaves the K230 VB subsystem
+            # allocated, causing the next MediaManager.init() to fail.
+            MediaManager.deinit(force=True)
         except BaseException:
             pass
+        self.sensor = None
+        self.osd_img = None
+        self.ready = False
+        gc.collect()
+        time.sleep_ms(200)
 
 
 class DetectionApp(AIBase):
@@ -296,20 +348,29 @@ class DetectionApp(AIBase):
         if output.shape[0] < output.shape[1]:
             output = output.transpose()
 
+        combined = self.class_map is ROAD_CLASS_MAP
+        if combined and output.shape[1] not in (11, 17):
+            raise ValueError("Unexpected road model output channels")
         boxes_data = output[:, 0:4]
-        scores_data = output[:, 4:]
         if self.target_class_index is None:
+            scores_data = output[:, 4:11] if combined else output[:, 4:]
             best_scores = np.max(scores_data, axis=1)
-            best_classes = np.argmax(scores_data, axis=1)
         else:
-            index = self.target_class_index
-            best_scores = np.max(scores_data[:, index:index + 1], axis=1)
-            best_classes = None
+            best_scores = output[:, 4 + self.target_class_index]
         selected = np.nonzero(best_scores >= self.confidence_threshold)[0]
+        if not len(selected):
+            return []
+        if self.target_class_index is None:
+            best_classes = np.argmax(scores_data, axis=1)
 
         boxes = []
         scores = []
         class_ids = []
+        corrections = []
+        has_depth = combined and output.shape[1] == 17
+        thresholds = CLASS_MIN_CONFIDENCE
+        if combined:
+            thresholds = ROAD_384_CONFIDENCE if self.rgb888p_size[0] == 384 else ROAD_MIN_CONFIDENCE
         for selected_index in selected:
             index = int(selected_index)
             best_score = float(best_scores[index])
@@ -320,15 +381,18 @@ class DetectionApp(AIBase):
             best_class = self.class_map.get(model_class)
             if best_class is None:
                 continue
+            if best_score < thresholds.get(best_class, CONFIDENCE_THRESHOLD):
+                continue
 
             cx = float(boxes_data[index, 0])
             cy = float(boxes_data[index, 1])
             width = float(boxes_data[index, 2])
             height = float(boxes_data[index, 3])
-            left = int((cx - 0.5 * width) * self.x_factor)
-            top = int((cy - 0.5 * height) * self.y_factor)
-            right = int((cx + 0.5 * width) * self.x_factor)
-            bottom = int((cy + 0.5 * height) * self.y_factor)
+            # Keep subpixel extents for small, distant targets.
+            left = (cx - 0.5 * width) * self.x_factor
+            top = (cy - 0.5 * height) * self.y_factor
+            right = (cx + 0.5 * width) * self.x_factor
+            bottom = (cy + 0.5 * height) * self.y_factor
 
             left = _clamp(left, 0, self.rgb888p_size[0] - 1)
             top = _clamp(top, 0, self.rgb888p_size[1] - 1)
@@ -342,9 +406,6 @@ class DetectionApp(AIBase):
             area_ratio = float(box_width * box_height) / float(
                 self.rgb888p_size[0] * self.rgb888p_size[1]
             )
-            min_confidence = CLASS_MIN_CONFIDENCE.get(best_class, CONFIDENCE_THRESHOLD)
-            if best_score < min_confidence:
-                continue
             if area_ratio > WHOLE_FRAME_AREA_RATIO:
                 continue
             if best_class == 0 and area_ratio > MAX_BUS_AREA_RATIO and best_score < 0.90:
@@ -355,31 +416,41 @@ class DetectionApp(AIBase):
             boxes.append([left, top, right, bottom])
             scores.append(best_score)
             class_ids.append(best_class)
+            if has_depth:
+                channel = DEPTH_CHANNELS.get(best_class)
+                value = float(output[index, channel]) if channel is not None else 0.5
+                corrections.append(1.0 + DEPTH_CORRECTION_SCALE * (value - 0.5))
 
-        keep = self._nms(boxes, scores)
+        keep = self._nms(boxes, scores, class_ids)
         result = []
-        for index in keep[:MAX_BOXES]:
-            result.append(
-                boxes[index]
-                + [scores[index], class_ids[index]]
-            )
+        for index in keep:
+            row = boxes[index] + [scores[index], class_ids[index]]
+            if has_depth:
+                row.append(corrections[index])
+            result.append(row)
         return result
 
-    def _nms(self, boxes, scores):
+    def _nms(self, boxes, scores, class_ids):
         if not boxes:
             return []
         order = list(range(len(scores)))
         order.sort(key=lambda item: scores[item], reverse=True)
         keep = []
-        while order:
-            current = order[0]
-            order = order[1:]
+        for current in order:
+            suppressed = False
+            for previous in keep:
+                # A rider can overlap a motorbike. Keep person and vehicle
+                # suppression groups independent even on the combined model.
+                if (class_ids[previous] == PERSON_CLASS_ID) != (class_ids[current] == PERSON_CLASS_ID):
+                    continue
+                if _box_iou(boxes[previous], boxes[current]) >= NMS_THRESHOLD:
+                    suppressed = True
+                    break
+            if suppressed:
+                continue
             keep.append(current)
-            remaining = []
-            for candidate in order:
-                if _box_iou(boxes[current], boxes[candidate]) < NMS_THRESHOLD:
-                    remaining.append(candidate)
-            order = remaining
+            if len(keep) == MAX_BOXES:
+                break
         return keep
 
     def draw_result(self, pipeline, detections, overall_risk):
@@ -397,10 +468,10 @@ class DetectionApp(AIBase):
             elif risk == 1:
                 color = COLOR_ATTENTION
 
-            x = x1 * self.display_size[0] // self.rgb888p_size[0]
-            y = y1 * self.display_size[1] // self.rgb888p_size[1]
-            width = (x2 - x1) * self.display_size[0] // self.rgb888p_size[0]
-            height = (y2 - y1) * self.display_size[1] // self.rgb888p_size[1]
+            x = int(x1 * self.display_size[0] / self.rgb888p_size[0])
+            y = int(y1 * self.display_size[1] / self.rgb888p_size[1])
+            width = int((x2 - x1) * self.display_size[0] / self.rgb888p_size[0])
+            height = int((y2 - y1) * self.display_size[1] / self.rgb888p_size[1])
             pipeline.osd_img.draw_rectangle(
                 x,
                 y,
@@ -440,16 +511,63 @@ class DetectionApp(AIBase):
 
 
 class SimpleTracker:
-    def __init__(self):
+    def __init__(self, motion=False):
         self.tracks = []
         self.next_id = 1
+        self.motion = motion
+
+    def _associate_motion(self, detections, now_ms):
+        # Match by extrapolated centre and the last observed box. Use the
+        # unmodified detection for ranging, without feeding prediction back.
+        pairs = []
+        for j, track in enumerate(self.tracks):
+            dt = time.ticks_diff(now_ms, track["last_seen_ms"])
+            a, b, c, d = track["bbox"]
+            vx, vy = track.get("flow", (0.0, 0.0))
+            dx, dy = vx * min(dt, 180), vy * min(dt, 180)
+            predicted = (a+dx, b+dy, c+dx, d+dy)
+            for i, box in enumerate(detections):
+                if box[5] != track["class_id"]:
+                    continue
+                score = _box_iou(predicted, box[:4])
+                if dx or dy:
+                    score = max(score, 0.89 * _box_iou(track["bbox"], box[:4]))
+                if score >= (0.25 if dt <= 150 else TRACK_IOU_THRESHOLD):
+                    pairs.append((score if dt <= 150 else 0.7*score, i, j))
+        pairs.sort(reverse=True)
+        used = [False] * len(detections)
+        for _, i, j in pairs:
+            track = self.tracks[j]
+            if used[i] or track["matched"]:
+                continue
+            used[i] = True
+            box = detections[i]
+            dt = time.ticks_diff(now_ms, track["last_seen_ms"])
+            if dt > 0:
+                a, b, c, d = track["bbox"]
+                dx = 0.5 * (box[0]+box[2]-a-c) / dt
+                dy = 0.5 * (box[1]+box[3]-b-d) / dt
+                vx, vy = track.get("flow", (dx, dy))
+                track["flow"] = (0.5*(vx+dx), 0.5*(vy+dy))
+            track["bbox"] = box[:4]
+            track["score"] = float(box[4])
+            track["depth_factor"] = box[6] if len(box) > 6 else 1.0
+            track["last_seen_ms"] = now_ms
+            track["matched"] = True
+        return [box for i, box in enumerate(detections) if not used[i]]
 
     def update(self, detections, now_ms):
+        # Expire before association. A late match must not resurrect old speed.
+        max_age_ms = RANGE_RESET_MS if self.motion else TRACK_MAX_AGE_MS
+        self.tracks = [
+            track for track in self.tracks
+            if time.ticks_diff(now_ms, track["last_seen_ms"]) <= max_age_ms
+        ]
         for track in self.tracks:
             track["matched"] = False
 
-        unmatched = []
-        for detection in detections:
+        unmatched = self._associate_motion(detections, now_ms) if self.motion else []
+        for detection in (() if self.motion else detections):
             best_track = None
             best_iou = 0.0
             for track in self.tracks:
@@ -462,6 +580,7 @@ class SimpleTracker:
             if best_track is not None and best_iou >= TRACK_IOU_THRESHOLD:
                 best_track["bbox"] = detection[:4]
                 best_track["score"] = float(detection[4])
+                best_track["depth_factor"] = detection[6] if len(detection) > 6 else 1.0
                 best_track["last_seen_ms"] = now_ms
                 best_track["matched"] = True
             else:
@@ -472,11 +591,11 @@ class SimpleTracker:
                 "id": self.next_id,
                 "bbox": detection[:4],
                 "score": float(detection[4]),
+                "depth_factor": detection[6] if len(detection) > 6 else 1.0,
                 "class_id": int(detection[5]),
                 "last_seen_ms": now_ms,
                 "matched": True,
-                "previous_distance_m": None,
-                "previous_time_ms": None,
+                "history": [],
                 "distance_m": 0.0,
                 "speed_mps": 0.0,
                 "candidate_risk": 0,
@@ -486,59 +605,172 @@ class SimpleTracker:
             self.next_id += 1
             self.tracks.append(track)
 
-        self.tracks = [
-            track
-            for track in self.tracks
-            if time.ticks_diff(now_ms, track["last_seen_ms"]) <= TRACK_MAX_AGE_MS
-        ]
         return self.tracks
 
 
 class RiskController:
-    def __init__(self, frame_width_px):
+    def __init__(self, frame_width_px, frame_height_px=320, fx=None, fy=None, coefficients=None):
+        self.width = frame_width_px
+        self.height = frame_height_px
+        self.coefficients = coefficients or {}
         half_fov = math.radians(HORIZONTAL_FOV_DEG * 0.5)
-        self.focal_length_px = float(frame_width_px) / (2.0 * math.tan(half_fov))
+        self.fx = fx or FOCAL_X_PX or frame_width_px / (2.0 * math.tan(half_fov))
+        self.fy = fy or FOCAL_Y_PX or self.fx * SOURCE_ASPECT_RATIO * frame_height_px / frame_width_px
+
+    def measure(self, class_id, bbox):
+        x1, y1, x2, y2 = bbox
+        width_scale = self.fx / max(1.0, x2 - x1)
+        height_scale = self.fy / max(1.0, y2 - y1)
+        clipped_x = x1 <= 1 or x2 >= self.width - 1
+        clipped_y = y1 <= 1 or y2 >= self.height - 1
+        learned = self.coefficients.get(class_id)
+        if learned is not None and not clipped_x and not clipped_y:
+            return learned[0] + learned[1] * height_scale + learned[2] * width_scale
+        by_width = width_scale * VEHICLE_WIDTHS_M[class_id]
+        by_height = height_scale * TARGET_HEIGHTS_M[class_id]
+        if clipped_x and clipped_y:
+            return min(by_width, by_height)
+        if clipped_y:
+            return by_width
+        if clipped_x or class_id == PERSON_CLASS_ID:
+            return by_height
+        # A car seen at an angle exposes its side, inflating apparent width.
+        # Heavy vehicles and motorcycles have less predictable heights.
+        weight = 0.7 if class_id == 1 else 0.35
+        if by_width < 0.75 * by_height:
+            weight = 0.9 if class_id == 1 else 0.6
+        return by_width + weight * (by_height - by_width)
+
+    def near_offset(self, class_id, bbox):
+        learned = self.coefficients.get(class_id)
+        if learned is None:
+            return 0.0
+        x1, y1, x2, y2 = bbox
+        if x1 <= 1 or x2 >= self.width - 1 or y1 <= 1 or y2 >= self.height - 1:
+            return 0.0
+        return learned[3]
+
+    def gap(self, class_id, bbox, factor=1.0):
+        offset = self.near_offset(class_id, bbox)
+        gap = self.measure(class_id, bbox) - offset
+        if offset and 0.8 <= factor <= 1.2:
+            gap *= factor
+        return max(0.1, gap)
+
+    def smooth(self, track, now_ms, measured):
+        if self.coefficients:
+            return self.filter_range(track, now_ms, measured)
+        # Estimate the present value and slope, not the delayed window mean.
+        history = track["history"]
+        if history and time.ticks_diff(now_ms, history[-1][0]) > RANGE_RESET_MS:
+            history.clear()
+            track["outlier"] = 0
+            track["risk_frames"] = 0
+        while history and (len(history) >= 7 or
+                           time.ticks_diff(now_ms, history[0][0]) > RANGE_WINDOW_MS):
+            history.pop(0)
+        if len(history) >= 2:
+            dt = time.ticks_diff(now_ms, history[-1][0]) * 0.001
+            prediction = track["distance_m"] - track["speed_mps"] * dt
+            # Bound the influence of an isolated bad box. A sustained change
+            # is admitted on its second observation.
+            limit = max(0.5, track["distance_m"] * 0.09, 20 * dt)
+            residual = measured - prediction
+            if abs(residual) > limit and residual * track.get("outlier", 0) <= 0:
+                track["outlier"] = residual
+                measured = prediction + _clamp(residual, -limit, limit)
+            else:
+                track["outlier"] = 0
+        history.append((now_ms, measured))
+        if len(history) == 1:
+            return measured, 0.0
+        # Least squares with age relative to now. Positive slope means closing.
+        sum_t = sum_d = sum_tt = sum_td = 0.0
+        for stamp, distance in history:
+            age = time.ticks_diff(now_ms, stamp) * 0.001
+            sum_t += age
+            sum_d += distance
+            sum_tt += age * age
+            sum_td += age * distance
+        count = len(history)
+        denominator = count * sum_tt - sum_t * sum_t
+        if denominator <= 0.000001:
+            return measured, 0.0
+        speed = _clamp((count * sum_td - sum_t * sum_d) / denominator, -40.0, 40.0)
+        estimate = (sum_d - speed * sum_t) / count
+        return _clamp(estimate, measured * 0.7, measured * 1.3), speed
+
+    def filter_range(self, track, now_ms, measured):
+        """Two-state Kalman filter with elapsed time in seconds and depth in m."""
+        history = track["history"]
+        person = track["class_id"] == PERSON_CLASS_ID
+        if history and time.ticks_diff(now_ms, history[-1][0]) > RANGE_RESET_MS:
+            history.clear()
+            track["outlier"] = 0.0
+            track["risk_frames"] = 0
+        # A fixed percentage error in apparent size translates to a growing
+        # range variance. Pedestrian boxes fluctuate with pose and stride.
+        sigma = max(0.10, measured * (0.075 if person else 0.06))
+        variance = sigma * sigma
+        if not history:
+            track["covariance"] = (variance, 0.0, 25.0 if person else 144.0)
+            history.append((now_ms, measured))
+            return measured, 0.0
+        dt = max(0.0, time.ticks_diff(now_ms, history[-1][0]) * 0.001)
+        if len(history) >= 2:
+            history.pop(0)
+        history.append((now_ms, measured))
+        # Filter state uses signed range rate. Public speed is positive
+        # when closing, hence the sign reversal on input and output.
+        rate = -track["speed_mps"]
+        prediction = track["distance_m"] + rate * dt
+        a, b, c = track["covariance"]
+        q = 6.25 if person else 25.0
+        a += dt * (2.0 * b + c * dt) + q * dt * dt * dt / 3.0
+        b += dt * (c + 0.5 * q * dt)
+        c += q * dt
+        total = a + variance
+        k0, k1 = a / total, b / total
+        residual = measured - prediction
+        limit = 3.0 * math.sqrt(total)
+        if abs(residual) > limit and residual * track.get("outlier", 0.0) <= 0:
+            # Limit one bad measurement. Accept persistent changes promptly.
+            track["outlier"] = residual
+            residual = _clamp(residual, -limit, limit)
+        else:
+            track["outlier"] = 0.0
+        track["covariance"] = (a * (1.0 - k0), b * (1.0 - k0), max(0.0, c - b * k1))
+        estimate = _clamp(prediction + k0 * residual, measured * 0.7, measured * 1.3)
+        return estimate, _clamp(-rate - k1 * residual, -40.0, 40.0)
 
     def evaluate(self, tracks, now_ms):
         overall = 0
         results = []
         for track in tracks:
             if not track["matched"]:
+                track["risk_frames"] = 0
                 continue
-            x1, y1, x2, y2 = track["bbox"]
-            width_px = max(1.0, float(x2 - x1))
-            height_px = max(1.0, float(y2 - y1))
-            class_id = _clamp(int(track["class_id"]), 0, len(VEHICLE_WIDTHS_M) - 1)
-            if class_id == PERSON_CLASS_ID:
-                distance_by_width = self.focal_length_px * VEHICLE_WIDTHS_M[class_id] / width_px
-                distance_by_height = self.focal_length_px * PERSON_HEIGHT_M / height_px
-                distance = min(distance_by_width, distance_by_height)
-            else:
-                distance = self.focal_length_px * VEHICLE_WIDTHS_M[class_id] / width_px
-
-            previous_distance = track["previous_distance_m"]
-            previous_time = track["previous_time_ms"]
-            speed = 0.0
-            if previous_distance is not None and previous_time is not None:
-                delta_ms = time.ticks_diff(now_ms, previous_time)
-                if delta_ms > 0:
-                    speed = (previous_distance - distance) / (delta_ms / 1000.0)
-            track["previous_distance_m"] = distance
-            track["previous_time_ms"] = now_ms
+            class_id = track["class_id"]
+            # Train on KITTI centre Z, then range to the nearby face for the
+            # rider display and both alert thresholds. Smooth only that gap.
+            offset = self.near_offset(class_id, track["bbox"])
+            measured = self.gap(class_id, track["bbox"], track.get("depth_factor", 1.0))
+            distance, speed = self.smooth(track, now_ms, measured)
             track["distance_m"] = distance
+            track["center_m"] = distance + offset
             track["speed_mps"] = speed
 
-            if class_id == PERSON_CLASS_ID:
-                if distance <= PERSON_DANGER_DISTANCE_M:
-                    risk = 2
-                elif distance <= PERSON_SAFE_DISTANCE_M:
-                    risk = 1
-                else:
-                    risk = 0
-            elif distance <= DANGER_DISTANCE_M:
+            is_person = class_id == PERSON_CLASS_ID
+            danger = PERSON_DANGER_DISTANCE_M if is_person else DANGER_DISTANCE_M
+            attention = PERSON_SAFE_DISTANCE_M if is_person else SAFE_DISTANCE_M
+            if offset:
+                learned = self.coefficients[class_id]
+                danger *= 1.0 + learned[4]
+                attention *= 1.0 + learned[5]
+            if distance <= danger:
                 risk = 2
-            elif distance <= SAFE_DISTANCE_M and (
-                previous_distance is None or speed >= ATTENTION_SPEED_MPS
+            elif distance <= attention and (
+                is_person or len(track["history"]) == 1 or speed >= ATTENTION_SPEED_MPS
             ):
                 risk = 1
             else:
@@ -633,8 +865,25 @@ class AlertController:
         self._buzzer_kind = 0
         self._last_buzzer_ms = 0
         self._last_buzzer_kind = 0
-        self._last_prompt_ms = 0
+        self._last_prompt_ms = None
         self._last_prompt_key = 0
+        # The inference loop publishes detection state.  Only the worker
+        # thread owns PCM playback, so a disappearing target cannot truncate
+        # the prompt that is already playing.
+        self.state = ALERT_STATE_IDLE
+        self.person_detected = False
+        self.play_window_start = 0
+        self.playing = False
+        self.loop_enabled = False
+        # paused is a reversible UART STOP state. stop_requested/_closed are
+        # terminal and are used only by close() during final application exit.
+        self.paused = False
+        self._audio_cancel_seq = 0
+        self.stop_requested = False
+        self._requested_level = 0
+        self._requested_prompt_kind = 0
+        self._active_level = 0
+        self._active_prompt_kind = 0
 
         # Keep the hardware chirp independent from the PCM speaker path.
         if YbBuzzer is not None:
@@ -683,6 +932,10 @@ class AlertController:
     def start(self):
         if self._audio is None or self._stream is not None:
             return
+        if _thread is None:
+            print("speaker disabled: _thread unavailable")
+            self._safe_close(close_buzzer=False)
+            return
         try:
             self._stream = self._audio.open(
                 format=self._audio.get_format_from_width(2),
@@ -692,8 +945,7 @@ class AlertController:
                 output=1,
                 frames_per_buffer=SPEAKER_FRAME_SAMPLES,
             )
-            if _thread is not None:
-                self._thread = _thread.start_new_thread(self._run, ())
+            self._thread = _thread.start_new_thread(self._run, ())
             print("speaker ready: rate=44100")
         except BaseException as error:
             print("speaker start failed:", error)
@@ -708,8 +960,7 @@ class AlertController:
         now_ms = time.ticks_ms()
         buzzer_key = self.level * 10 + self._buzzer_kind
         if (
-            self._last_buzzer_kind == buzzer_key
-            and self._last_buzzer_ms != 0
+            self._last_buzzer_ms != 0
             and time.ticks_diff(now_ms, self._last_buzzer_ms) < ALERT_REPEAT_COOLDOWN_MS
         ):
             return False
@@ -732,6 +983,7 @@ class AlertController:
             for beep_index in range(BUZZER_BEEPS):
                 if (
                     self._closed
+                    or self.paused
                     or self.level <= 0
                     or self._buzzer_kind != active_kind
                 ):
@@ -752,12 +1004,18 @@ class AlertController:
             self._buzzer_active = False
 
     def update(self, level, person_present=False, prompt_kind=0):
+        if self._closed or self.paused:
+            return
         level = int(level)
         prompt_kind = int(prompt_kind)
         self.level = level
+        self.person_detected = bool(person_present)
+        self._requested_level = level
+        self._requested_prompt_kind = prompt_kind
         self._buzzer_kind = prompt_kind if level > 0 else 0
         if level > 0 and prompt_kind > 0:
-            self._start_buzzer_alert(prompt_kind)
+            if self._stream is None:
+                self._start_buzzer_alert(prompt_kind)
         else:
             if self._buzzer is not None:
                 try:
@@ -766,26 +1024,50 @@ class AlertController:
                     pass
         if self._stream is None:
             return
-        self._prompt_kind = prompt_kind
-        if self._thread is not None:
-            return
 
-        now_ms = time.ticks_ms()
-        if level <= 0:
-            self._fallback_last_ms = 0
+    def _set_state(self, state):
+        if self.state == state:
             return
-        interval_ms = 700 if level == 1 else 280
-        if self._fallback_last_ms == 0 or time.ticks_diff(now_ms, self._fallback_last_ms) >= interval_ms:
-            self._write_buffer(self._fallback_tone, level)
-            self._fallback_last_ms = now_ms
+        old_state = ALERT_STATE_NAMES[self.state]
+        self.state = state
+        print("[{}] speaker state:".format(time.ticks_ms()), old_state, "->", ALERT_STATE_NAMES[state])
 
-    def _write_buffer(self, data, level, prompt_kind=0):
+    def _source_is_present(self, prompt_kind):
+        if prompt_kind == 1:
+            return (
+                self.person_detected
+                and self._requested_level > 0
+                and self._requested_prompt_kind == 1
+            )
+        return (
+            self._requested_level > 0
+            and self._requested_prompt_kind == prompt_kind
+        )
+
+    def _trigger_ready(self):
+        if self._requested_level <= 0 or self._requested_prompt_kind <= 0:
+            return False
+        if self._requested_prompt_kind == 1:
+            if not self.person_detected:
+                return False
+        return (
+            self._last_prompt_ms is None
+            or time.ticks_diff(time.ticks_ms(), self._last_prompt_ms)
+            >= ALERT_REPEAT_COOLDOWN_MS
+        )
+
+    def _write_buffer(self, data):
         if self._stream is None or not data:
-            return
+            return False
+        cancel_seq = self._audio_cancel_seq
         position = 0
         while position < len(data):
-            if self._closed or self.level != level or self._prompt_kind != prompt_kind:
-                return
+            # A disappearing detection does not abort a prompt.  UART STOP or
+            # controller shutdown may abort at a PCM frame boundary.
+            if self._closed or self.stop_requested:
+                return False
+            if self.paused or cancel_seq != self._audio_cancel_seq:
+                return None
             chunk = data[position:position + self._frame_bytes]
             if len(chunk) < self._frame_bytes:
                 chunk = chunk + self._silence[len(chunk):]
@@ -796,66 +1078,166 @@ class AlertController:
                 # Disable only the audio path and keep detection running.
                 print("speaker write failed:", error)
                 self._safe_close(close_buzzer=False)
-                return
+                return False
             position += self._frame_bytes
-
-    def _wait_for_level(self, level, duration_ms, prompt_kind=None):
-        end_ms = time.ticks_ms() + duration_ms
-        while (
-            not self._closed
-            and self.level == level
-            and (prompt_kind is None or self._prompt_kind == prompt_kind)
-        ):
-            if time.ticks_diff(end_ms, time.ticks_ms()) <= 0:
-                break
-            time.sleep_ms(10)
-        return self.level == level and (
-            prompt_kind is None or self._prompt_kind == prompt_kind
-        )
+        return True
 
     def _run(self):
         try:
             while not self._closed:
-                level = self.level
-                if level <= 0:
+                if self.stop_requested:
+                    self._set_state(ALERT_STATE_STOPPING)
+                    break
+                if self.paused:
+                    self.playing = False
+                    self.loop_enabled = False
+                    self._active_level = 0
+                    self._active_prompt_kind = 0
+                    if self.state != ALERT_STATE_IDLE:
+                        self._set_state(ALERT_STATE_STOPPING)
+                        self._set_state(ALERT_STATE_IDLE)
                     time.sleep_ms(10)
                     continue
-                prompt_kind = self._prompt_kind
-                speech = (
-                    self._speech_person
-                    if prompt_kind == 1
-                    else self._speech_vehicle
-                    if prompt_kind == 2
-                    else None
-                )
-                repeat_ms = (
-                    SPEECH_REPEAT_ATTENTION_MS
-                    if level == 1
-                    else SPEECH_REPEAT_DANGER_MS
-                )
-                prompt_key = level * 10 + prompt_kind
-                now_ms = time.ticks_ms()
-                can_play = (
-                    self._last_prompt_key != prompt_key
-                    or self._last_prompt_ms == 0
-                    or time.ticks_diff(now_ms, self._last_prompt_ms) >= repeat_ms
-                )
-                if speech is not None:
-                    if can_play:
-                        self._write_buffer(speech, level, prompt_kind)
-                        self._last_prompt_key = prompt_key
-                        self._last_prompt_ms = now_ms
-                    self._wait_for_level(level, repeat_ms, prompt_kind)
-                else:
-                    if can_play:
-                        self._write_buffer(self._fallback_tone, level, prompt_kind)
-                        self._last_prompt_key = prompt_key
-                        self._last_prompt_ms = now_ms
-                    self._wait_for_level(level, repeat_ms, prompt_kind)
+
+                if self.state == ALERT_STATE_IDLE:
+                    self.playing = False
+                    self.loop_enabled = False
+                    if self._trigger_ready():
+                        self._set_state(ALERT_STATE_TRIGGERED)
+                    else:
+                        time.sleep_ms(10)
+                    continue
+
+                if self.state == ALERT_STATE_TRIGGERED:
+                    self._active_level = self._requested_level
+                    self._active_prompt_kind = self._requested_prompt_kind
+                    if (
+                        self._active_level <= 0
+                        or self._active_prompt_kind <= 0
+                        or not self._source_is_present(self._active_prompt_kind)
+                    ):
+                        self._set_state(ALERT_STATE_IDLE)
+                        continue
+                    self.play_window_start = time.ticks_ms()
+                    self.loop_enabled = True
+                    self._prompt_kind = self._active_prompt_kind
+                    self._set_state(ALERT_STATE_PLAYING)
+                    continue
+
+                if self.state == ALERT_STATE_PLAYING:
+                    prompt_kind = self._active_prompt_kind
+                    speech = (
+                        self._speech_person
+                        if prompt_kind == 1
+                        else self._speech_vehicle
+                        if prompt_kind == 2
+                        else None
+                    )
+                    data = speech if speech is not None else self._fallback_tone
+                    self._start_buzzer_alert(prompt_kind)
+                    self.playing = True
+                    completed = self._write_buffer(data)
+                    self.playing = False
+                    if completed is None:
+                        if not self.stop_requested and not self._closed:
+                            self.loop_enabled = False
+                            self._active_level = 0
+                            self._active_prompt_kind = 0
+                            self._set_state(ALERT_STATE_STOPPING)
+                            self._set_state(ALERT_STATE_IDLE)
+                            continue
+                    if not completed:
+                        self._set_state(ALERT_STATE_STOPPING)
+                        break
+                    self._last_prompt_key = self._active_level * 10 + prompt_kind
+                    self._last_prompt_ms = time.ticks_ms()
+                    self._set_state(ALERT_STATE_LOOP_WAIT)
+                    continue
+
+                if self.state == ALERT_STATE_LOOP_WAIT:
+                    # Every prompt finishes before a full silent delay begins.
+                    # Flicker, risk changes and person/vehicle switches cannot
+                    # bypass this shared delay. STOP remains checked above.
+                    if time.ticks_diff(time.ticks_ms(), self._last_prompt_ms) < ALERT_REPEAT_COOLDOWN_MS:
+                        time.sleep_ms(10)
+                        continue
+                    self.loop_enabled = False
+                    self._active_level = 0
+                    self._active_prompt_kind = 0
+                    self._set_state(ALERT_STATE_IDLE)
+                    continue
+
+                if self.state == ALERT_STATE_STOPPING:
+                    if self.paused and not self.stop_requested and not self._closed:
+                        self._set_state(ALERT_STATE_IDLE)
+                        continue
+                    break
+
+                self._set_state(ALERT_STATE_IDLE)
+                time.sleep_ms(10)
         except BaseException as error:
             print("speaker thread stopped:", error)
         finally:
+            self.playing = False
+            self.loop_enabled = False
             self._thread_done = True
+
+    def pause(self):
+        """Abort audio at the next PCM frame but keep the worker alive."""
+        if self._closed:
+            return
+        self._audio_cancel_seq += 1
+        self.paused = True
+        self.level = 0
+        self.person_detected = False
+        self.play_window_start = 0
+        self.loop_enabled = False
+        self._requested_level = 0
+        self._requested_prompt_kind = 0
+        self._active_level = 0
+        self._active_prompt_kind = 0
+        self._buzzer_kind = 0
+        if self._buzzer is not None:
+            try:
+                self._buzzer.off()
+            except BaseException:
+                pass
+        print("speaker paused")
+
+    def resume(self):
+        """Return a paused worker to IDLE without recreating audio."""
+        if self._closed:
+            return
+        was_paused = self.paused
+        self.paused = False
+        self.level = 0
+        self.person_detected = False
+        self.play_window_start = 0
+        self.playing = False
+        self.loop_enabled = False
+        self._requested_level = 0
+        self._requested_prompt_kind = 0
+        self._active_level = 0
+        self._active_prompt_kind = 0
+        self._last_prompt_ms = None
+        self._last_prompt_key = 0
+        self._set_state(ALERT_STATE_IDLE)
+        if was_paused:
+            print("speaker resumed")
+
+    def request_stop(self):
+        """Terminal stop used only by close(), never by UART 00."""
+        self.stop_requested = True
+        self.level = 0
+        self.person_detected = False
+        self._requested_level = 0
+        self._requested_prompt_kind = 0
+        self._buzzer_kind = 0
+        if self._buzzer is not None:
+            try:
+                self._buzzer.off()
+            except BaseException:
+                pass
 
     def _safe_close(self, close_buzzer=True):
         if self._stream is not None:
@@ -888,6 +1270,7 @@ class AlertController:
             self._buzzer = None
 
     def close(self):
+        self.request_stop()
         self._closed = True
         if self._thread is not None:
             for _ in range(20):
@@ -913,37 +1296,50 @@ def _path_exists(path):
         return False
 
 
-def main():
+def main(control=None, control_factory=None):
+    has_320 = _path_exists(ROAD_MODEL_PATH)
+    has_384 = _path_exists(ROAD_384_PATH)
+    use_384 = has_384 and (PREFERRED_ROAD_SIZE == 384 or not has_320)
+    combined = has_320 or has_384
+    size = 384 if use_384 else MODEL_INPUT_SIZE
+    ai_size = [size, size] if combined else RGB888P_SIZE
+    thresholds = ROAD_384_CONFIDENCE if use_384 else ROAD_MIN_CONFIDENCE
     if DISPLAY_MODE == "virt":
-        pipeline = VirtualPipeLine(RGB888P_SIZE, DISPLAY_SIZE)
+        pipeline = VirtualPipeLine(ai_size, DISPLAY_SIZE)
     else:
         pipeline = PipeLine(
-            rgb888p_size=RGB888P_SIZE,
+            rgb888p_size=ai_size,
             display_size=DISPLAY_SIZE,
             display_mode=DISPLAY_MODE,
             debug_mode=0,
         )
-    pipeline_ready = False
     vehicle_detector = None
     person_detector = None
     alert = AlertController()
-    control = SerialControl() if SerialControl is not None else None
+    owns_control = False
     try:
+        print("MAIN_START: initializing camera, display, KPU and speaker")
         pipeline.create()
-        pipeline_ready = True
+        vehicle_path = RANGE_MODEL_PATH if _path_exists(RANGE_MODEL_PATH) else KMODEL_PATH
+        if combined:
+            vehicle_path = ROAD_384_PATH if use_384 else ROAD_MODEL_PATH
+        person_path = COMPACT_PERSON_PATH if _path_exists(COMPACT_PERSON_PATH) else PERSON_KMODEL_PATH
         vehicle_detector = DetectionApp(
-            KMODEL_PATH,
-            model_input_size=(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
-            rgb888p_size=RGB888P_SIZE,
+            vehicle_path,
+            model_input_size=(size, size),
+            rgb888p_size=ai_size,
             display_size=DISPLAY_SIZE,
-            class_map=VEHICLE_CLASS_MAP,
+            class_map=ROAD_CLASS_MAP if combined else VEHICLE_CLASS_MAP,
+            confidence_threshold=min(thresholds.values()) if combined else CONFIDENCE_THRESHOLD,
             debug_mode=0,
         )
         vehicle_detector.config_preprocess()
-        if _path_exists(PERSON_KMODEL_PATH):
+        if combined:
+            person_path = "integrated"
+        elif _path_exists(person_path):
             try:
                 person_detector = DetectionApp(
-                    PERSON_KMODEL_PATH,
+                    person_path,
                     model_input_size=(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
                     rgb888p_size=RGB888P_SIZE,
                     display_size=DISPLAY_SIZE,
@@ -952,7 +1348,6 @@ def main():
                     target_class_index=0,
                     debug_mode=0,
                 )
-                person_detector.config_preprocess()
             except BaseException as error:
                 print("person model disabled:", error)
                 if person_detector is not None:
@@ -963,11 +1358,29 @@ def main():
                 person_detector = None
         else:
             print("person model missing, vehicle-only mode:", PERSON_KMODEL_PATH)
-        print("rear vehicle ready:", KMODEL_PATH, "person:", person_detector is not None, "person_speaker:", ENABLE_PERSON_SPEAKER, "vehicle_speaker:", ENABLE_VEHICLE_SPEAKER, "display:", DISPLAY_MODE)
-        tracker = SimpleTracker()
-        risk_controller = RiskController(RGB888P_SIZE[0])
+        print("rear vehicle ready:", vehicle_path, "person:", person_path if combined or person_detector else None, "person_speaker:", ENABLE_PERSON_SPEAKER, "vehicle_speaker:", ENABLE_VEHICLE_SPEAKER, "display:", DISPLAY_MODE)
+        tracker = SimpleTracker(motion=combined)
+        learned = RANGE_COEFFICIENTS if combined else {}
+        risk_controller = RiskController(ai_size[0], ai_size[1], coefficients=learned)
+        print("range fx/fy (px):", risk_controller.fx, risk_controller.fy,
+              "learned classes:", len(learned))
+        if combined and not learned:
+            print("road_range.py missing, using geometric ranging")
         alert.start()
+        # Start UART only after camera/display/models are fully initialized.
+        # Starting a blocking UART reader before pipeline.create() can prevent
+        # the camera preview from becoming ready on some K230 firmwares.
+        if control is None:
+            if control_factory is not None:
+                control = control_factory()
+            elif SerialControl is not None:
+                control = SerialControl()
+                owns_control = True
+        if control is not None:
+            control.start_reader()
         startup_ms = time.ticks_ms()
+        was_enabled = True
+        last_command_seq = control.command_seq if control is not None else 0
         frame_count = 0
         fps_start_ms = startup_ms
         capture_ms = 0
@@ -978,27 +1391,55 @@ def main():
 
         while True:
             exitpoint()
-            if control is not None and not control.poll():
-                alert.update(0, False, 0)
+            enabled = control.poll() if control is not None else True
+            if control is not None and control.command_seq != last_command_seq:
+                last_command_seq = control.command_seq
+                print(
+                    "CONTROL COMMAND #{}: {}".format(
+                        last_command_seq, "START" if enabled else "STOP"
+                    )
+                )
+            if not enabled:
+                if was_enabled:
+                    alert.pause()
+                    print("MAIN PAUSED: UART STOP; camera/KPU/UART remain alive")
+                    was_enabled = False
                 time.sleep_ms(20)
                 continue
+            if not was_enabled:
+                # Drop stale tracking/audio state. Hardware and threads are
+                # deliberately retained, so START is immediate and repeatable.
+                tracker = SimpleTracker(motion=combined)
+                frame_count = 0
+                startup_ms = time.ticks_ms()
+                fps_start_ms = startup_ms
+                capture_ms = 0
+                detect_ms = 0
+                risk_ms = 0
+                draw_ms = 0
+                show_ms = 0
+                alert.resume()
+                was_enabled = True
+                print("MAIN RESUMED: UART START; same main loop and resources")
             with ScopedTiming("total", 0):
                 loop_start = time.ticks_ms()
                 frame = pipeline.get_frame()
                 capture_end = time.ticks_ms()
                 vehicle_tensors = vehicle_detector.preprocess(frame)
                 vehicle_results = vehicle_detector.inference(vehicle_tensors)
-                vehicle_detections = vehicle_detector.postprocess(vehicle_results)
-                person_detections = []
+                detections = vehicle_detector.postprocess(vehicle_results)
                 if person_detector is not None:
-                    person_tensors = person_detector.preprocess(frame)
-                    person_results = person_detector.inference(person_tensors)
-                    person_detections = person_detector.postprocess(person_results)
-                detections = vehicle_detections + person_detections
+                    # Both models consume the same RGB uint8 NCHW 320x320 frame.
+                    person_results = person_detector.inference(vehicle_tensors)
+                    detections.extend(person_detector.postprocess(person_results))
                 infer_end = time.ticks_ms()
                 now_ms = infer_end
-                tracks = tracker.update(detections, now_ms)
-                current, overall_risk = risk_controller.evaluate(tracks, now_ms)
+                if control is not None:
+                    # Use fresh model results, independently of risk/audio and
+                    # stale tracks. UART control shares one 8-second cooldown.
+                    control.notify_detection(bool(detections), now_ms)
+                tracks = tracker.update(detections, capture_end)
+                current, overall_risk = risk_controller.evaluate(tracks, capture_end)
                 person_alert = 0
                 vehicle_alert = 0
                 for track in current:
@@ -1048,22 +1489,25 @@ def main():
                 if DEBUG_LOG_EVERY_FRAMES > 0 and frame_count % DEBUG_LOG_EVERY_FRAMES == 0:
                     detail_parts = []
                     for track in current:
-                        detail_parts.append("{}:{:.2f}/{:.1f}m/W{}%/H{}%/R{}".format(
+                        detail_parts.append("{}:{:.2f}/{:.1f}m/W{}%/H{}%/R{}/px={:.2f}x{:.2f}".format(
                             LABELS[track["class_id"]],
                             track["score"],
                             track["distance_m"],
-                            int((track["bbox"][2] - track["bbox"][0]) * 100 / RGB888P_SIZE[0]),
-                            int((track["bbox"][3] - track["bbox"][1]) * 100 / RGB888P_SIZE[1]),
+                            int((track["bbox"][2] - track["bbox"][0]) * 100 / ai_size[0]),
+                            int((track["bbox"][3] - track["bbox"][1]) * 100 / ai_size[1]),
                             track["risk"],
+                            track["bbox"][2] - track["bbox"][0],
+                            track["bbox"][3] - track["bbox"][1],
                         ))
                     detail_text = ";".join(detail_parts)
+                    people = sum(1 for det in detections if det[5] == PERSON_CLASS_ID)
                     elapsed_ms = time.ticks_diff(now_ms, fps_start_ms)
                     if elapsed_ms > 0:
                         print("STATS FPS={:.2f} DET={} VEH={} PERSON={} RISK={} SPK={} DETAILS={} ms(cap={:.1f},detect={:.1f},risk={:.1f},draw={:.1f},show={:.1f})".format(
                             DEBUG_LOG_EVERY_FRAMES * 1000.0 / elapsed_ms,
                             len(draw_detections),
-                            len(vehicle_detections),
-                            len(person_detections),
+                            len(detections) - people,
+                            people,
                             overall_risk,
                             alert_risk,
                             detail_text,
@@ -1085,17 +1529,46 @@ def main():
         pass
     except BaseException as error:
         print("rear vehicle error:", error)
+        raise
     finally:
         if alert is not None:
-            alert.close()
-        if control is not None:
-            control.close()
+            try:
+                alert.close()
+            except BaseException as error:
+                print("alert cleanup error:", error)
+        if owns_control and control is not None:
+            try:
+                control.close()
+            except BaseException as error:
+                print("control cleanup error:", error)
         if person_detector is not None:
-            person_detector.deinit()
+            try:
+                person_detector.deinit()
+            except BaseException as error:
+                print("person detector cleanup error:", error)
         if vehicle_detector is not None:
-            vehicle_detector.deinit()
-        if pipeline_ready:
+            try:
+                vehicle_detector.deinit()
+            except BaseException as error:
+                print("vehicle detector cleanup error:", error)
+        try:
             pipeline.destroy()
+        except BaseException as error:
+            print("pipeline cleanup error:", error)
+        try:
+            Sensor.deinit()
+        except BaseException as error:
+            print("forced sensor cleanup error:", error)
+        # Also cover the imported PipeLine implementation used by LCD/HDMI.
+        # Calling force deinit again is harmless and closes any VB state left
+        # behind by a partial create/destroy failure.
+        try:
+            MediaManager.deinit(force=True)
+        except BaseException as error:
+            print("forced media cleanup error:", error)
+        gc.collect()
+        time.sleep_ms(300)
+        print("MAIN_STOPPED: all application resources released")
 
 
 if __name__ == "__main__":

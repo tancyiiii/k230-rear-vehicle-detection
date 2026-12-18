@@ -1,0 +1,14 @@
+{
+  "model": "rear_vehicle/road_320.kmodel",
+  "model_bytes": 3074032,
+  "model_sha256": "c1ad166adc9ca54b870f1fccccea4f5db4ef062ed38d5b8037e27c0db16a9c22",
+  "onnx_source": "road_depth_tune_11_full.onnx",
+  "onnx_sha256": "c3e97490820c52e594e2b246689ec2447ef1b8af2266e564de5fb1783f5b9854",
+  "nncase": "2.11.0",
+  "input_shape": [1, 3, 320, 320],
+  "output_shape": [1, 17, 2100],
+  "labels": ["bus", "car", "microbus", "motorbike", "pickup-van", "truck", "person"],
+  "confidence_thresholds": [0.325, 0.3, 0.275, 0.3, 0.3, 0.25, 0.325],
+  "range_coefficients": "rear_vehicle/road_range.py",
+  "camera_calibration_available": false
+}
